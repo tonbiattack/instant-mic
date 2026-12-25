@@ -132,3 +132,18 @@ func LocalIPs() []net.IP {
 	}
 	return out
 }
+
+// DefaultRouteIP returns the local IPv4 address the OS would use to reach the
+// internet, which is normally the LAN address of the active interface. It
+// returns nil when no default route is available.
+func DefaultRouteIP() net.IP {
+	conn, err := net.Dial("udp", "8.8.8.8:80")
+	if err != nil {
+		return nil
+	}
+	defer conn.Close()
+	if addr, ok := conn.LocalAddr().(*net.UDPAddr); ok {
+		return addr.IP
+	}
+	return nil
+}
