@@ -814,33 +814,29 @@ func TestTranscribeConcurrentConnectionsIsolated(t *testing.T) {
 
 func TestConcurrentTextSameIDExecutesOnce(t *testing.T) {
 	env := newTranscribeEnv(t, transcribe.Status{Provider: "hex", Available: true})
-	token := env.pair(t, "dev-1")
-	ws, _ := env.connectReady(t, "dev-1", token)
+	t1 := env.pair(t, "dev-1")
+	t2 := env.pair(t, "dev-2")
+	ws1, _ := env.connectReady(t, "dev-1", t1)
+	ws2, _ := env.connectReady(t, "dev-2", t2)
 	msg := protocol.Text{Type: protocol.TypeText, ID: "same-id", Text: "一回だけ入力"}
 	var wg sync.WaitGroup
 	var once atomic.Int32
-	for i := 0; i < 2; i++ {
+	// One writer per connection: gorilla/websocket forbids concurrent writes
+	// on the same socket.
+	for _, ws := range []*websocket.Conn{ws1, ws2} {
 		wg.Add(1)
-		go func() {
+		go func(ws *websocket.Conn) {
 			defer wg.Done()
 			if err := ws.WriteJSON(msg); err == nil {
 				once.Add(1)
 			}
-		}()
+		}(ws)
 	}
 	wg.Wait()
-	// Read the two acks.
-	_ = ws.SetReadDeadline(time.Now().Add(3 * time.Second))
-	var acks []protocol.Ack
-	for len(acks) < 2 {
-		var ack protocol.Ack
-		if err := ws.ReadJSON(&ack); err != nil {
-			t.Fatalf("read ack: %v", err)
-		}
-		acks = append(acks, ack)
-	}
-	if len(acks) != 2 || !acks[0].OK || !acks[1].OK {
-		t.Fatalf("acks = %+v", acks)
+	ack1 := readAck(t, ws1)
+	ack2 := readAck(t, ws2)
+	if !ack1.OK || !ack2.OK {
+		t.Fatalf("acks = %+v / %+v", ack1, ack2)
 	}
 	if texts, _ := env.ins.snapshot(); len(texts) != 1 {
 		t.Fatalf("typed %d times: %v", len(texts), texts)
