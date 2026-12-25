@@ -114,11 +114,27 @@ func TestPrimaryHostPrefersLANAddress(t *testing.T) {
 		net.ParseIP("127.0.0.1"),
 		net.ParseIP("169.254.1.1"),
 		net.ParseIP("192.168.0.7"),
-	}))
+	}, nil))
 	if ip == nil || ip.String() != "192.168.0.7" {
 		t.Fatalf("primaryHost = %v, want 192.168.0.7", ip)
 	}
-	if got := primaryHost(nil); got == "" {
+	if got := primaryHost(nil, nil); got == "" {
 		t.Fatal("primaryHost returned empty for no addresses")
+	}
+	// A Tailscale/CGNAT address must not win over a private LAN address.
+	ip = net.ParseIP(primaryHost([]net.IP{
+		net.ParseIP("100.68.251.60"),
+		net.ParseIP("10.20.1.216"),
+	}, nil))
+	if ip == nil || ip.String() != "10.20.1.216" {
+		t.Fatalf("primaryHost = %v, want 10.20.1.216", ip)
+	}
+	// The default-route address wins among private addresses.
+	ip = net.ParseIP(primaryHost([]net.IP{
+		net.ParseIP("172.29.128.1"),
+		net.ParseIP("10.20.1.216"),
+	}, net.ParseIP("10.20.1.216")))
+	if ip == nil || ip.String() != "10.20.1.216" {
+		t.Fatalf("primaryHost = %v, want 10.20.1.216", ip)
 	}
 }

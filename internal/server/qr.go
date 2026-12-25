@@ -123,7 +123,23 @@ func validFingerprint(fp string) bool {
 
 // primaryHost picks an address a phone on the same LAN can reach. The QR code
 // carries one host; mDNS covers the case where DHCP changes it later.
-func primaryHost(ips []net.IP) string {
+// preferred is tried first when it is a private LAN address, so a Tailscale or
+// CGNAT address never wins over the LAN address.
+func primaryHost(ips []net.IP, preferred net.IP) string {
+	if preferred != nil {
+		if v4 := preferred.To4(); v4 != nil && v4.IsPrivate() {
+			for _, ip := range ips {
+				if v4.Equal(ip.To4()) {
+					return v4.String()
+				}
+			}
+		}
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil && v4.IsPrivate() {
+			return v4.String()
+		}
+	}
 	for _, ip := range ips {
 		if v4 := ip.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
 			return v4.String()
@@ -158,7 +174,7 @@ func (s *Server) PairingQR() (PairingQR, bool) {
 	}
 	cfg := s.store.Snapshot()
 	payload := QRPayload{
-		Host:        primaryHost(netutil.LocalIPs()),
+		Host:        primaryHost(netutil.LocalIPs(), netutil.DefaultRouteIP()),
 		Port:        s.Port(),
 		Fingerprint: s.fingerprint,
 		Secret:      secret,
