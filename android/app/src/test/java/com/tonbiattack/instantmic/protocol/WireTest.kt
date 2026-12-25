@@ -117,6 +117,77 @@ class WireTest {
     }
 
     @Test
+    fun `ready carries transcriber status`() {
+        val ready = ReadyMessage.parse(
+            JSONObject(
+                """{"type":"ready","protocol":1,"serverName":"PC","serverId":"s1",
+                   "transcriber":{"provider":"hex","available":true,"version":"3.9.1"}}""",
+            ),
+        )
+        assertNotNull(ready)
+        assertTrue(ready!!.transcriber.available)
+        assertEquals("hex", ready.transcriber.provider)
+        assertEquals("3.9.1", ready.transcriber.version)
+
+        val legacy = ReadyMessage.parse(
+            JSONObject("""{"type":"ready","protocol":1,"serverName":"PC","serverId":"s1"}"""),
+        )
+        assertNotNull(legacy)
+        assertTrue(!legacy!!.transcriber.available)
+        assertEquals("", legacy.transcriber.provider)
+    }
+
+    @Test
+    fun `transcribe audio and cancel message shapes`() {
+        val begin = JSONObject(TranscribeMessage("op-1", "ja").toJson())
+        assertEquals("transcribe", begin.getString("type"))
+        assertEquals("op-1", begin.getString("id"))
+        assertEquals("ja", begin.getString("language"))
+
+        val audio = JSONObject(AudioMessage("op-2", "op-1", "AAECAw==").toJson())
+        assertEquals("audio", audio.getString("type"))
+        assertEquals("op-2", audio.getString("id"))
+        assertEquals("op-1", audio.getString("transcribeId"))
+        assertEquals(16000, audio.getInt("sampleRate"))
+        assertEquals(1, audio.getInt("channels"))
+        assertEquals(16, audio.getInt("bits"))
+        assertEquals("AAECAw==", audio.getString("data"))
+
+        val cancel = JSONObject(TranscribeCancelMessage("op-3", "op-1").toJson())
+        assertEquals("transcribeCancel", cancel.getString("type"))
+        assertEquals("op-1", cancel.getString("transcribeId"))
+    }
+
+    @Test
+    fun `ack carries transcription and focus information`() {
+        val ack = AckMessage.parse(
+            JSONObject(
+                """{"type":"ack","id":"op-1","ok":true,"applied":"transcript",
+                   "transcript":"こんにちは","targetChanged":true,
+                   "target":{"title":"メモ帳","process":"notepad.exe","ready":true,"elevated":false},
+                   "targetToken":"tok-1"}""",
+            ),
+        )
+        assertNotNull(ack)
+        assertEquals("こんにちは", ack!!.transcript)
+        assertTrue(ack.targetChanged)
+        assertEquals("メモ帳", ack.target!!.title)
+        assertEquals("tok-1", ack.targetToken)
+    }
+
+    @Test
+    fun `text key and erase messages carry a target token`() {
+        val text = JSONObject(TextMessage("op-1", "hi", targetToken = "tok-1").toJson())
+        assertEquals("tok-1", text.getString("targetToken"))
+        val key = JSONObject(KeyMessage("op-2", "enter", targetToken = "tok-2").toJson())
+        assertEquals("tok-2", key.getString("targetToken"))
+        val erase = JSONObject(EraseMessage("op-3", 2, targetToken = "tok-3").toJson())
+        assertEquals("tok-3", erase.getString("targetToken"))
+        // No token keeps the old shape.
+        assertTrue(!JSONObject(TextMessage("op-4", "hi").toJson()).has("targetToken"))
+    }
+
+    @Test
     fun `fingerprints normalize`() {
         val hex = "AA:BB:CC".lowercase()
         assertEquals("aabbcc", Fingerprints.normalize(hex))

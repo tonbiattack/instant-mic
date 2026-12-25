@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"runtime"
+	"strconv"
 	"strings"
 	"unsafe"
 
@@ -139,6 +140,9 @@ type WindowsInserter struct{}
 // New returns the platform inserter.
 func New() Inserter { return &WindowsInserter{} }
 
+// sendInputs reports how SendInput accepted the batch. When only some events
+// were inserted, the partial result is wrapped with ErrPartialInput so callers
+// know that part of the input already took effect.
 func sendInputs(in []inputUnion) error {
 	if len(in) == 0 {
 		return nil
@@ -148,8 +152,11 @@ func sendInputs(in []inputUnion) error {
 		uintptr(unsafe.Pointer(&in[0])),
 		unsafe.Sizeof(in[0]),
 	)
-	if n != 0 {
+	if n == uintptr(len(in)) {
 		return nil
+	}
+	if n != 0 {
+		return fmt.Errorf("%w: %d of %d input events were inserted", ErrPartialInput, int(n), len(in))
 	}
 	if err != nil {
 		return fmt.Errorf("SendInput: %w", err)
@@ -249,7 +256,15 @@ func (w *WindowsInserter) EraseText(count int) error {
 			end = len(events)
 		}
 		if err := sendInputs(events[start:end]); err != nil {
-			return err
+			if start == 0 {
+				// Nothing was injected yet: the caller can safely retry or undo.
+				return err
+			}
+			// Earlier batches are already applied. Report this as partial so the
+			// server neither retries the erase nor restores an undo count.
+			done := start / 2
+			return fmt.Errorf("%w: erased %d of %d characters before SendInput failed: %v",
+				ErrPartialInput, done, count, err)
 		}
 	}
 	return nil
@@ -338,7 +353,7 @@ func (w *WindowsInserter) Status() Status {
 	var pid uint32
 	procGetWindowPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 
-	status := Status{HasFocus: true, Title: title}
+	status := Status{HasFocus: true, Title: title, TargetID: strconv.FormatUint(uint64(hwnd), 16)}
 	if pid != 0 {
 		status.Process = processName(pid)
 	}

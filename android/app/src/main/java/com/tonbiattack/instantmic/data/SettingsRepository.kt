@@ -9,6 +9,7 @@ import com.tonbiattack.instantmic.domain.TermDictionary
 import com.tonbiattack.instantmic.speech.IncrementalMode
 import com.tonbiattack.instantmic.speech.RecognitionEngine
 import com.tonbiattack.instantmic.speech.SilenceMode
+import com.tonbiattack.instantmic.speech.TranscriptionSource
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -39,6 +40,8 @@ data class Settings(
     val autoStartListening: Boolean = false,
     /** Which speech service to ask Android for. */
     val recognitionEngine: RecognitionEngine = RecognitionEngine.OnDevice,
+    /** Android speech recognition (default) or PC-side Hex transcription. */
+    val transcriptionSource: TranscriptionSource = TranscriptionSource.Android,
     /** How long to wait for silence before ending an utterance. */
     val silenceMode: SilenceMode = SilenceMode.Standard,
     /** Whether settled phrases are typed while the user is still speaking. */
@@ -80,6 +83,7 @@ class SettingsRepository(private val context: Context) {
         val haptics = stringPreferencesKey("haptics_enabled")
         val autoStart = stringPreferencesKey("auto_start_listening")
         val recognitionEngine = stringPreferencesKey("recognition_engine")
+        val transcriptionSource = stringPreferencesKey("transcription_source")
         val silenceMode = stringPreferencesKey("silence_mode")
         val incrementalMode = stringPreferencesKey("incremental_mode")
         val termDictionary = stringPreferencesKey("term_dictionary")
@@ -100,6 +104,7 @@ class SettingsRepository(private val context: Context) {
             hapticsEnabled = prefs[Keys.haptics]?.toBooleanStrictOrNull() ?: true,
             autoStartListening = prefs[Keys.autoStart]?.toBooleanStrictOrNull() ?: false,
             recognitionEngine = RecognitionEngine.fromStorage(prefs[Keys.recognitionEngine]),
+            transcriptionSource = TranscriptionSource.fromStorage(prefs[Keys.transcriptionSource]),
             silenceMode = SilenceMode.fromStorage(prefs[Keys.silenceMode]),
             incrementalMode = IncrementalMode.fromStorage(prefs[Keys.incrementalMode]),
             termDictionary = prefs[Keys.termDictionary]?.toBooleanStrictOrNull() ?: true,
@@ -162,6 +167,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun setRecognitionEngine(engine: RecognitionEngine) {
         context.dataStore.edit { it[Keys.recognitionEngine] = engine.name }
+    }
+
+    suspend fun setTranscriptionSource(source: TranscriptionSource) {
+        context.dataStore.edit { it[Keys.transcriptionSource] = source.name }
     }
 
     suspend fun setSilenceMode(mode: SilenceMode) {

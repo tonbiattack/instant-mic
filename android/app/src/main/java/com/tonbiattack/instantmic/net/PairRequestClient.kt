@@ -199,6 +199,9 @@ class PairRequestClient(
         }
         return OkHttpClient.Builder()
             .sslSocketFactory(context.socketFactory, trust)
+            // The fingerprint (from the prompt/mDNS) is the identity check;
+            // the address can be a LAN, Tailscale or mDNS host outside the SAN.
+            .hostnameVerifier { _, _ -> true }
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .build()

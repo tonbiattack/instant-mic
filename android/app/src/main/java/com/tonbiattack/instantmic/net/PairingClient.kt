@@ -77,6 +77,10 @@ class PairingClient {
         }
         val client = OkHttpClient.Builder()
             .sslSocketFactory(sslContext.socketFactory, captures)
+            // Identity comes from the pinned fingerprint (when a hint exists)
+            // or is recorded for later pinning, so the hostname may be any
+            // reachable LAN/Tailscale/mDNS address not in the certificate SAN.
+            .hostnameVerifier { _, _ -> true }
             .connectTimeout(8, TimeUnit.SECONDS)
             .readTimeout(8, TimeUnit.SECONDS)
             .build()

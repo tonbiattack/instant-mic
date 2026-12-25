@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -106,6 +107,111 @@ func TestValidID(t *testing.T) {
 		if got := ValidID(id); got != want {
 			t.Errorf("ValidID(%q) = %v, want %v", id, got, want)
 		}
+	}
+}
+
+func TestDecodeTranscribe(t *testing.T) {
+	msg, err := DecodeTranscribe([]byte(`{"type":"transcribe","id":"op-1"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg.Language != "ja" {
+		t.Fatalf("default language = %q", msg.Language)
+	}
+	msg, err = DecodeTranscribe([]byte(`{"type":"transcribe","id":"op-1","language":"en-US"}`))
+	if err != nil || msg.Language != "en-US" {
+		t.Fatalf("msg = %+v, err = %v", msg, err)
+	}
+	for _, s := range []string{
+		`{"type":"audio","id":"op-1"}`,
+		`{"type":"transcribe"}`,
+		`{"type":"transcribe","id":"bad id"}`,
+		`{"type":"transcribe","id":"op-1","language":"ja;rm -rf"}`,
+		`{"type":"transcribe","id":"op-1","language":"japanese"}`,
+		`not json`,
+	} {
+		if _, err := DecodeTranscribe([]byte(s)); err == nil {
+			t.Errorf("DecodeTranscribe(%q) succeeded", s)
+		}
+	}
+}
+
+func TestDecodeAudio(t *testing.T) {
+	pcm := []byte{1, 2, 3, 4}
+	payload := base64.StdEncoding.EncodeToString(pcm)
+	good := `{"type":"audio","id":"op-1","transcribeId":"tr-1",` +
+		`"sampleRate":16000,"channels":1,"bits":16,"data":"` + payload + `"}`
+	msg, err := DecodeAudio([]byte(good))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(msg.PCM) != string(pcm) {
+		t.Fatalf("pcm = %v", msg.PCM)
+	}
+
+	// A recording longer than the 30 second cap is refused.
+	tooLong := base64.StdEncoding.EncodeToString(make([]byte, MaxAudioBytes+2))
+	bad := []string{
+		`{"type":"transcribe","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":1,"bits":16,"data":"` + payload + `"}`,
+		`{"type":"audio","id":"op-1","sampleRate":16000,"channels":1,"bits":16,"data":"` + payload + `"}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":8000,"channels":1,"bits":16,"data":"` + payload + `"}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":2,"bits":16,"data":"` + payload + `"}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":1,"bits":8,"data":"` + payload + `"}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":1,"bits":16,"data":""}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":1,"bits":16,"data":"!!!"}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":1,"bits":16,"data":"` + base64.StdEncoding.EncodeToString([]byte{1, 2, 3}) + `"}`,
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1","sampleRate":16000,"channels":1,"bits":16,"data":"` + tooLong + `"}`,
+		`not json`,
+	}
+	for _, s := range bad {
+		if _, err := DecodeAudio([]byte(s)); err == nil {
+			t.Errorf("DecodeAudio(%.80s) succeeded", s)
+		}
+	}
+}
+
+func TestDecodeTranscribeCancel(t *testing.T) {
+	if _, err := DecodeTranscribeCancel([]byte(`{"type":"transcribeCancel","id":"op-1","transcribeId":"tr-1"}`)); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{
+		`{"type":"audio","id":"op-1","transcribeId":"tr-1"}`,
+		`{"type":"transcribeCancel","id":"op-1"}`,
+		`{"type":"transcribeCancel","transcribeId":"tr-1"}`,
+	} {
+		if _, err := DecodeTranscribeCancel([]byte(s)); err == nil {
+			t.Errorf("DecodeTranscribeCancel(%q) succeeded", s)
+		}
+	}
+}
+
+func TestAckAndReadyJSONShape(t *testing.T) {
+	ready := Ready{Type: TypeReady, Transcriber: TranscriberStatus{Provider: "hex", Available: true, Version: "3.9.1"}}
+	data, err := json.Marshal(ready)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"transcriber":{"provider":"hex","available":true,"version":"3.9.1"}`) {
+		t.Errorf("ready JSON = %s", data)
+	}
+
+	ack := Ack{Type: TypeAck, ID: "op-1", OK: true, Transcript: "こんにちは", TargetChanged: true, TargetToken: "tok"}
+	data, err = json.Marshal(ack)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"transcript":"こんにちは"`, `"targetChanged":true`, `"targetToken":"tok"`} {
+		if !strings.Contains(string(data), want) {
+			t.Errorf("ack JSON %s missing %s", data, want)
+		}
+	}
+	// targetToken on an input message survives a round trip.
+	var msg Text
+	if err := json.Unmarshal([]byte(`{"type":"text","id":"op-1","text":"x","targetToken":"tok"}`), &msg); err != nil {
+		t.Fatal(err)
+	}
+	if msg.TargetToken != "tok" {
+		t.Errorf("TargetToken = %q", msg.TargetToken)
 	}
 }
 

@@ -62,7 +62,18 @@ func (f *fakeInserter) PressKey(seq speech.Sequence, count int) error {
 	return nil
 }
 
-func (f *fakeInserter) Status() input.Status { return f.status }
+func (f *fakeInserter) Status() input.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.status
+}
+
+// setStatus replaces the fake foreground window, for focus-change tests.
+func (f *fakeInserter) setStatus(status input.Status) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status = status
+}
 
 func (f *fakeInserter) EraseText(count int) error {
 	f.mu.Lock()
@@ -104,7 +115,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ins := &fakeInserter{status: input.Status{HasFocus: true, Title: "メモ帳"}}
+	ins := &fakeInserter{status: input.Status{HasFocus: true, Title: "メモ帳", TargetID: "test-window"}}
 	advertise := false
 	srv := New(Config{Store: store, Inserter: ins, Advertise: &advertise})
 

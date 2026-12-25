@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,7 +21,11 @@ const (
 	pongWait       = 75 * time.Second
 	pingPeriod     = 25 * time.Second
 	maxMessageSize = 64 << 10
-	authWait       = 10 * time.Second
+	// maxAuthenticatedMessageSize allows a base64-encoded 30-second PCM16
+	// recording (about 1.28 MB) after authentication. It is only raised once
+	// the device token has been verified.
+	maxAuthenticatedMessageSize = 2 << 20
+	authWait                    = 10 * time.Second
 )
 
 var upgrader = websocket.Upgrader{
@@ -62,6 +67,13 @@ type conn struct {
 
 	// undo tracks this phone's last text insertion for "言い直し".
 	undo *undo
+	// tokens issues and checks the opaque target tokens sent with
+	// PC-side transcription results.
+	tokens *targetTokens
+	// transcribeMu guards the current local transcription session. Audio is
+	// transcribed off the read loop so a cancel can still be received.
+	transcribeMu sync.Mutex
+	session      *transcribeSession
 }
 
 func jsonUnmarshal(data []byte, v any) error { return json.Unmarshal(data, v) }
@@ -111,7 +123,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	ws.SetReadLimit(maxMessageSize)
 	_ = ws.SetReadDeadline(time.Now().Add(authWait))
 
-	c := &conn{srv: s, ws: ws, undo: newUndo()}
+	c := &conn{srv: s, ws: ws, undo: newUndo(), tokens: newTargetTokens()}
 	ready, err := c.authenticate(s)
 	if err != nil {
 		s.noteFailure(host)
@@ -162,6 +174,7 @@ func (c *conn) authenticate(s *Server) (protocol.Ready, error) {
 
 	// After authentication, keepalives govern the read deadline.
 	_ = c.ws.SetReadDeadline(time.Now().Add(pongWait))
+	c.ws.SetReadLimit(maxAuthenticatedMessageSize)
 	c.ws.SetPongHandler(func(string) error {
 		return c.ws.SetReadDeadline(time.Now().Add(pongWait))
 	})
@@ -174,6 +187,16 @@ func (c *conn) authenticate(s *Server) (protocol.Ready, error) {
 	s.store.MarkSeen(dev.ID)
 	cfg := s.store.Snapshot()
 	status := s.inserter.Status()
+	transcriber := protocol.TranscriberStatus{}
+	if s.transcriber != nil {
+		st := s.transcriber.Status(context.Background())
+		transcriber = protocol.TranscriberStatus{
+			Provider:  st.Provider,
+			Available: st.Available,
+			Version:   st.Version,
+			Reason:    st.Reason,
+		}
+	}
 	return protocol.Ready{
 		Type:        protocol.TypeReady,
 		Protocol:    protocol.Version,
@@ -182,12 +205,8 @@ func (c *conn) authenticate(s *Server) (protocol.Ready, error) {
 		ServerTime:  time.Now().UnixMilli(),
 		DeviceID:    dev.ID,
 		CommandPref: cfg.CommandPrefix,
-		Target: protocol.FocusTarget{
-			Title:    status.Title,
-			Process:  status.Process,
-			Ready:    status.HasFocus,
-			Elevated: status.Elevated,
-		},
+		Target:      focusTargetOf(status),
+		Transcriber: transcriber,
 	}, nil
 }
 
@@ -218,6 +237,12 @@ func (c *conn) handleMessage(data []byte) {
 		c.handleKey(data)
 	case protocol.TypeErase:
 		c.handleErase(data)
+	case protocol.TypeTranscribe:
+		c.handleTranscribe(data)
+	case protocol.TypeAudio:
+		c.handleAudio(data)
+	case protocol.TypeTranscribeCancel:
+		c.handleTranscribeCancel(data)
 	case protocol.TypePing:
 		c.handlePing(data)
 	case "":
@@ -242,13 +267,41 @@ func (c *conn) handleText(data []byte) {
 		return
 	}
 	if err := validateText(msg.Text); err != nil {
-		c.reply(protocol.Ack{Type: protocol.TypeAck, ID: msg.ID, OK: false, Error: err.Error()})
+		c.replyFrom(msg.ID, AckResult{OK: false, Error: err.Error()})
 		return
 	}
 
-	if res, ok := c.srv.dedupe.Lookup(msg.ID); ok {
-		c.replyFrom(msg.ID, res, 0)
-		return
+	res := c.srv.dedupe.Do(msg.ID, func() AckResult { return c.applyText(msg) })
+	c.replyFrom(msg.ID, res)
+}
+
+// targetCheck verifies the optional target token against the current
+// foreground window. An empty token keeps the Android speech-recognition
+// behavior, which has no transcription delay.
+func (c *conn) targetCheck(token string) (input.Status, bool) {
+	status := c.srv.inserter.Status()
+	if token == "" {
+		return status, true
+	}
+	want, ok := c.tokens.lookup(token)
+	if !ok || !status.HasFocus || status.TargetID == "" || status.TargetID != want {
+		return status, false
+	}
+	return status, true
+}
+
+// applyText executes one text message. It is called at most once per ID by
+// dedupe.Do; duplicates wait for the in-flight execution and share its result.
+func (c *conn) applyText(msg protocol.Text) AckResult {
+	status, ok := c.targetCheck(msg.TargetToken)
+	if !ok {
+		target := focusTargetOf(status)
+		return AckResult{
+			OK:            false,
+			Error:         "入力先のウィンドウが変わったため入力しません",
+			TargetChanged: msg.TargetToken != "",
+			Target:        &target,
+		}
 	}
 
 	result := speech.Interpret(msg.Text)
@@ -264,7 +317,7 @@ func (c *conn) handleText(data []byte) {
 		if err := validateLiteral(msg.Text); err != nil {
 			res = AckResult{OK: false, Error: err.Error()}
 		} else if err := c.srv.inserter.InsertText(msg.Text); err != nil {
-			res = AckResult{OK: false, Error: humanInputError(err)}
+			res = AckResult{OK: false, Error: humanInputError(err), Partial: errors.Is(err, input.ErrPartialInput)}
 		} else {
 			res = AckResult{OK: true, Applied: "text"}
 		}
@@ -275,38 +328,53 @@ func (c *conn) handleText(data []byte) {
 	default:
 		res = c.srv.apply(result)
 	}
-	elapsed := time.Since(start).Milliseconds()
+	res.ElapsedMS = time.Since(start).Milliseconds()
 
 	// A successful literal insertion is the only thing "言い直し" may remove.
 	// Anything else changes the target in ways the receiver cannot measure.
-	if res.OK && (msg.Literal || result.Kind == speech.KindText) {
+	switch {
+	case res.OK && msg.Literal:
 		// An incremental phrase continues the same insertion, so its length
 		// accumulates until a key action or an undo closes the record.
-		if msg.Literal {
-			c.undo.addText(len([]rune(msg.Text)))
-		} else {
-			c.undo.recordText(len([]rune(result.Text)))
-		}
-	} else if res.OK {
+		c.undo.addText(len([]rune(msg.Text)), status.TargetID)
+	case res.OK && result.Kind == speech.KindText:
+		c.undo.recordText(len([]rune(result.Text)), status.TargetID)
+	case !res.OK && res.Partial:
+		// Part of the text already reached the document; the undo record no
+		// longer describes what is there.
+		c.undo.invalidate()
+	case res.OK:
 		c.undo.invalidate()
 	}
 
-	c.srv.dedupe.Store(msg.ID, res)
 	if !res.OK {
 		c.srv.emit("warn", "入力に失敗: "+res.Error)
 	}
-	c.replyFrom(msg.ID, res, elapsed)
+	return res
 }
 
 // applyErase removes the last text insertion, if one is pending.
 func (c *conn) applyErase() AckResult {
-	pending, ok := c.undo.take()
-	if !ok {
+	status := c.srv.inserter.Status()
+	pending, state := c.undo.take(status.TargetID)
+	switch state {
+	case undoNone:
 		return AckResult{OK: false, Error: "取り消せる入力がありません"}
+	case undoTargetChanged:
+		target := focusTargetOf(status)
+		return AckResult{
+			OK:            false,
+			Error:         "入力先のウィンドウが変わったため取り消しません",
+			TargetChanged: true,
+			Target:        &target,
+		}
 	}
 	if err := c.srv.inserter.EraseText(pending); err != nil {
+		if errors.Is(err, input.ErrPartialInput) {
+			return AckResult{OK: false, Error: humanInputError(err), Partial: true}
+		}
 		// The text is still there, so keep the record for a retry.
-		c.undo.recordText(pending)
+		c.undo.restore(pending, status.TargetID)
 		return AckResult{OK: false, Error: humanInputError(err)}
 	}
 	return AckResult{OK: true, Applied: "erase"}
@@ -323,40 +391,48 @@ func (c *conn) handleErase(data []byte) {
 		_ = c.send(protocol.Error{Type: protocol.TypeError, Code: "bad_erase", Message: err.Error()})
 		return
 	}
-	if res, ok := c.srv.dedupe.Lookup(msg.ID); ok {
-		c.replyFrom(msg.ID, res, 0)
-		return
-	}
+	res := c.srv.dedupe.Do(msg.ID, func() AckResult { return c.applyEraseMessage(msg) })
+	c.replyFrom(msg.ID, res)
+}
 
-	pending, ok := c.undo.take()
-	if !ok {
-		res := AckResult{OK: false, Error: "取り消せる入力がありません"}
-		c.srv.dedupe.Store(msg.ID, res)
-		c.replyFrom(msg.ID, res, 0)
-		return
+func (c *conn) applyEraseMessage(msg protocol.Erase) AckResult {
+	if msg.TargetToken != "" {
+		if _, ok := c.targetCheck(msg.TargetToken); !ok {
+			status := c.srv.inserter.Status()
+			target := focusTargetOf(status)
+			return AckResult{OK: false, Error: "入力先のウィンドウが変わったため取り消しません", TargetChanged: true, Target: &target}
+		}
+	}
+	status := c.srv.inserter.Status()
+	pending, state := c.undo.take(status.TargetID)
+	switch state {
+	case undoNone:
+		return AckResult{OK: false, Error: "取り消せる入力がありません"}
+	case undoTargetChanged:
+		target := focusTargetOf(status)
+		return AckResult{OK: false, Error: "入力先のウィンドウが変わったため取り消しません", TargetChanged: true, Target: &target}
 	}
 	if msg.Count != pending {
 		// Put the record back: the phone asked to delete a different amount, so
 		// nothing is deleted and a corrected request can still match.
-		c.undo.recordText(pending)
-		res := AckResult{OK: false, Error: "直前の入力と一致しないため取り消しません"}
-		c.srv.dedupe.Store(msg.ID, res)
-		c.replyFrom(msg.ID, res, 0)
-		return
+		c.undo.restore(pending, status.TargetID)
+		return AckResult{OK: false, Error: "直前の入力と一致しないため取り消しません"}
 	}
 
 	start := time.Now()
-	err = c.srv.inserter.EraseText(pending)
-	elapsed := time.Since(start).Milliseconds()
-	res := AckResult{OK: err == nil, Applied: "erase"}
+	err := c.srv.inserter.EraseText(pending)
+	res := AckResult{OK: err == nil, Applied: "erase", ElapsedMS: time.Since(start).Milliseconds()}
 	if err != nil {
-		// The text is still there, so keep the record for a retry.
-		c.undo.recordText(pending)
+		if errors.Is(err, input.ErrPartialInput) {
+			res.Partial = true
+		} else {
+			// The text is still there, so keep the record for a retry.
+			c.undo.restore(pending, status.TargetID)
+		}
 		res.Error = humanInputError(err)
 		c.srv.emit("warn", "取り消しに失敗: "+res.Error)
 	}
-	c.srv.dedupe.Store(msg.ID, res)
-	c.replyFrom(msg.ID, res, elapsed)
+	return res
 }
 
 func (c *conn) handleKey(data []byte) {
@@ -370,28 +446,33 @@ func (c *conn) handleKey(data []byte) {
 		_ = c.send(protocol.Error{Type: protocol.TypeError, ID: msg.ID, Code: "bad_key", Message: "unsupported key"})
 		return
 	}
-	if res, ok := c.srv.dedupe.Lookup(msg.ID); ok {
-		c.replyFrom(msg.ID, res, 0)
-		return
-	}
+	res := c.srv.dedupe.Do(msg.ID, func() AckResult { return c.applyKeyMessage(msg, seq) })
+	c.replyFrom(msg.ID, res)
+}
 
+func (c *conn) applyKeyMessage(msg protocol.Key, seq speech.Sequence) AckResult {
+	if msg.TargetToken != "" {
+		if _, ok := c.targetCheck(msg.TargetToken); !ok {
+			target := focusTargetOf(c.srv.inserter.Status())
+			return AckResult{OK: false, Error: "入力先のウィンドウが変わったため実行しません", TargetChanged: true, Target: &target}
+		}
+	}
 	count := msg.Count
 	if count < 1 {
 		count = 1
 	}
 	start := time.Now()
-	err = c.srv.inserter.PressKey(seq, count)
+	err := c.srv.inserter.PressKey(seq, count)
 	// A key action moves the caret or edits text in an app-specific way, so the
 	// previous insertion can no longer be undone safely.
 	c.undo.invalidate()
-	res := AckResult{OK: err == nil, Applied: seq.String()}
+	res := AckResult{OK: err == nil, Applied: seq.String(), ElapsedMS: time.Since(start).Milliseconds()}
 	if err != nil {
 		res.Error = humanInputError(err)
+		res.Partial = errors.Is(err, input.ErrPartialInput)
 		c.srv.emit("warn", "キー操作に失敗: "+res.Error)
 	}
-	elapsed := time.Since(start).Milliseconds()
-	c.srv.dedupe.Store(msg.ID, res)
-	c.replyFrom(msg.ID, res, elapsed)
+	return res
 }
 
 func (c *conn) handlePing(data []byte) {
@@ -412,15 +493,19 @@ func (c *conn) reply(ack protocol.Ack) {
 	_ = c.send(ack)
 }
 
-func (c *conn) replyFrom(id string, res AckResult, elapsed int64) {
+func (c *conn) replyFrom(id string, res AckResult) {
 	_ = c.send(protocol.Ack{
-		Type:      protocol.TypeAck,
-		ID:        id,
-		OK:        res.OK,
-		Duplicate: res.Duplicate,
-		Error:     res.Error,
-		Applied:   res.Applied,
-		ElapsedMS: elapsed,
+		Type:          protocol.TypeAck,
+		ID:            id,
+		OK:            res.OK,
+		Duplicate:     res.Duplicate,
+		Error:         res.Error,
+		Applied:       res.Applied,
+		ElapsedMS:     res.ElapsedMS,
+		Transcript:    res.Transcript,
+		TargetChanged: res.TargetChanged,
+		Target:        res.Target,
+		TargetToken:   res.TargetToken,
 	})
 }
 
@@ -435,12 +520,12 @@ func (s *Server) apply(result speech.Result) AckResult {
 		return AckResult{OK: false, Error: "取り消す入力がありません"}
 	case speech.KindKey:
 		if err := s.inserter.PressKey(result.Key, result.Count); err != nil {
-			return AckResult{OK: false, Error: humanInputError(err)}
+			return AckResult{OK: false, Error: humanInputError(err), Partial: errors.Is(err, input.ErrPartialInput)}
 		}
 		return AckResult{OK: true, Applied: result.Key.String()}
 	default:
 		if err := s.inserter.InsertText(result.Text); err != nil {
-			return AckResult{OK: false, Error: humanInputError(err)}
+			return AckResult{OK: false, Error: humanInputError(err), Partial: errors.Is(err, input.ErrPartialInput)}
 		}
 		return AckResult{OK: true, Applied: "text"}
 	}
@@ -467,6 +552,8 @@ func (s *Server) dropConn(c *conn) {
 // humanInputError turns injection errors into messages the phone can show.
 func humanInputError(err error) string {
 	switch {
+	case errors.Is(err, input.ErrPartialInput):
+		return "一部だけ入力されました。PCの画面を確認してください"
 	case errors.Is(err, input.ErrNoFocus):
 		return "入力先のウィンドウがありません"
 	case errors.Is(err, input.ErrElevatedTarget):

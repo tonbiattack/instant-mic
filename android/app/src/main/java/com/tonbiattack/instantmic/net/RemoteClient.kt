@@ -2,6 +2,7 @@ package com.tonbiattack.instantmic.net
 
 import com.tonbiattack.instantmic.data.Pairing
 import com.tonbiattack.instantmic.protocol.AckMessage
+import com.tonbiattack.instantmic.protocol.AudioMessage
 import com.tonbiattack.instantmic.protocol.AuthMessage
 import com.tonbiattack.instantmic.protocol.ErrorMessage
 import com.tonbiattack.instantmic.protocol.EraseMessage
@@ -12,7 +13,11 @@ import com.tonbiattack.instantmic.protocol.PingMessage
 import com.tonbiattack.instantmic.protocol.PongMessage
 import com.tonbiattack.instantmic.protocol.ReadyMessage
 import com.tonbiattack.instantmic.protocol.TextMessage
+import com.tonbiattack.instantmic.protocol.TranscribeCancelMessage
+import com.tonbiattack.instantmic.protocol.TranscribeMessage
+import com.tonbiattack.instantmic.protocol.TranscriberStatus
 import com.tonbiattack.instantmic.protocol.Wire
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -31,10 +36,11 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import org.json.JSONObject
+import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-    /** User-visible connection state. */
+/** User-visible connection state. */
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
     data object Connecting : ConnectionState
@@ -43,6 +49,8 @@ sealed interface ConnectionState {
         val latencyMs: Long?,
         /** The window the PC reported at connect time, when known. */
         val target: FocusTarget = FocusTarget(),
+        /** Whether the PC can transcribe recorded audio with Hex. */
+        val transcriber: TranscriberStatus = TranscriberStatus(),
     ) : ConnectionState
     data class Failed(val message: String, val retryable: Boolean) : ConnectionState
 }
@@ -55,6 +63,14 @@ data class DeliveryResult(
     val error: String?,
     val applied: String?,
     val elapsedMs: Long,
+    /** Raw text from a completed PC-side transcription. */
+    val transcript: String? = null,
+    /** True when the foreground window moved during transcription; nothing was typed. */
+    val targetChanged: Boolean = false,
+    /** Foreground window when the acknowledgment was produced. */
+    val target: FocusTarget? = null,
+    /** Opaque token authorizing input into the window a transcription captured. */
+    val targetToken: String? = null,
 )
 
 /**
@@ -184,68 +200,133 @@ class RemoteClient(
 
     private suspend fun <T> withTimeoutOrNull(ms: Long, block: suspend () -> T): T? =
         kotlinx.coroutines.withTimeoutOrNull(ms) { block() }
+
     /** Sends literal text. Returns the receiver's acknowledgment. */
     suspend fun sendText(
         text: String,
         operationId: String = OperationIds.next(),
         /** True for a settled phrase of a longer utterance: never a command. */
         literal: Boolean = false,
-    ): DeliveryResult = send(TextMessage(operationId, text, literal).toJson(), operationId)
+        /** Optional window token from a PC-side transcription. */
+        targetToken: String? = null,
+    ): DeliveryResult = send(
+        TextMessage(operationId, text, literal, targetToken).toJson(),
+        operationId,
+    )
 
     /** Sends a fixed key sequence. Returns the receiver's acknowledgment. */
     suspend fun sendKey(
         wireName: String,
         count: Int = 1,
         operationId: String = OperationIds.next(),
-    ): DeliveryResult {
-        if (count > 1) {
-            return send(KeyMessage(operationId, wireName, count).toJson(), operationId)
-        }
-        return send(KeyMessage(operationId, wireName).toJson(), operationId)
-    }
+        targetToken: String? = null,
+    ): DeliveryResult = send(
+        KeyMessage(operationId, wireName, count, targetToken).toJson(),
+        operationId,
+    )
 
     /**
      * Asks the receiver to remove the last text insertion. The receiver checks
      * [count] against its own undo record, so a stale request cannot delete the
      * wrong amount.
      */
-    suspend fun sendErase(count: Int, operationId: String = OperationIds.next()): DeliveryResult =
-        send(EraseMessage(operationId, count).toJson(), operationId)
+    suspend fun sendErase(
+        count: Int,
+        operationId: String = OperationIds.next(),
+        targetToken: String? = null,
+    ): DeliveryResult = send(
+        EraseMessage(operationId, count, targetToken).toJson(),
+        operationId,
+    )
 
-    private suspend fun send(payload: String, id: String): DeliveryResult {
+    /** Starts a PC-side transcription session bound to the current window. */
+    suspend fun sendTranscribe(
+        language: String = "ja",
+        operationId: String = OperationIds.next(),
+    ): DeliveryResult = send(TranscribeMessage(operationId, language).toJson(), operationId)
+
+    /**
+     * Sends one bounded PCM16 recording for PC-side transcription.
+     *
+     * The ack can take as long as the PC engine needs (the receiver bounds it
+     * to 120 s), so this waits much longer than an ordinary input operation.
+     * A retry after a lost ack reuses the same operation ID, and the receiver
+     * de-duplicates it, so a slow transcription is never started twice.
+     */
+    suspend fun sendAudio(
+        transcribeId: String,
+        pcm: ByteArray,
+        operationId: String = OperationIds.next(),
+    ): DeliveryResult {
+        val data = Base64.getEncoder().encodeToString(pcm)
+        val payload = AudioMessage(operationId, transcribeId, data).toJson()
+        return send(payload, operationId, timeoutMs = AUDIO_ACK_TIMEOUT_MS)
+    }
+
+    /** Cancels a recording session or an in-flight PC-side transcription. */
+    suspend fun sendTranscribeCancel(
+        transcribeId: String,
+        operationId: String = OperationIds.next(),
+    ): DeliveryResult = send(
+        TranscribeCancelMessage(operationId, transcribeId).toJson(),
+        operationId,
+    )
+
+    private suspend fun send(
+        payload: String,
+        id: String,
+        timeoutMs: Long = ACK_TIMEOUT_MS,
+    ): DeliveryResult {
         val ws = socket ?: return DeliveryResult(id, false, false, "未接続です", null, 0)
         if (_state.value !is ConnectionState.Connected) {
             return DeliveryResult(id, false, false, "未接続です", null, 0)
         }
         val deferred = CompletableDeferred<AckMessage>()
         pending[id] = deferred
-        if (!ws.send(payload)) {
-            pending.remove(id)
-            return DeliveryResult(id, false, false, "送信できませんでした", null, 0)
-        }
-        val ack = withTimeoutOrNull(ACK_TIMEOUT_MS) { deferred.await() }
-        if (ack == null) {
-            val current = socket
-            if (current != null && _state.value is ConnectionState.Connected) {
-                // The payload is resent with the same operation ID. The receiver
-                // de-duplicates IDs, so a lost ACK cannot type the text twice.
-                if (current.send(payload)) {
-                    val retry = withTimeoutOrNull(ACK_TIMEOUT_MS) { deferred.await() }
-                    pending.remove(id)
-                    if (retry != null) {
-                        return DeliveryResult(
-                            id, retry.ok, retry.duplicate, retry.error, retry.applied, retry.elapsedMs,
-                        )
+        try {
+            if (!ws.send(payload)) {
+                pending.remove(id)
+                return DeliveryResult(id, false, false, "送信できませんでした", null, 0)
+            }
+            val ack = withTimeoutOrNull(timeoutMs) { deferred.await() }
+            if (ack == null) {
+                val current = socket
+                if (current != null && _state.value is ConnectionState.Connected) {
+                    // The payload is resent with the same operation ID. The receiver
+                    // de-duplicates IDs, so a lost ACK cannot type the text twice.
+                    if (current.send(payload)) {
+                        val retry = withTimeoutOrNull(timeoutMs) { deferred.await() }
+                        if (retry != null) {
+                            return retry.toDelivery(id)
+                        }
                     }
                 }
+                // No acknowledgment: do not claim success.
+                return DeliveryResult(id, false, false, "応答がありません（再試行してください）", null, 0)
             }
+            return ack.toDelivery(id)
+        } catch (e: CancellationException) {
+            // The caller gave up (for example the user cancelled a recording);
+            // do not leave a dead entry behind for a later ACK to complete.
             pending.remove(id)
-            // No acknowledgment: do not claim success.
-            return DeliveryResult(id, false, false, "応答がありません（再試行してください）", null, 0)
+            throw e
+        } finally {
+            pending.remove(id)
         }
-        pending.remove(id)
-        return DeliveryResult(id, ack.ok, ack.duplicate, ack.error, ack.applied, ack.elapsedMs)
     }
+
+    private fun AckMessage.toDelivery(id: String): DeliveryResult = DeliveryResult(
+        operationId = id,
+        ok = ok,
+        duplicate = duplicate,
+        error = error,
+        applied = applied,
+        elapsedMs = elapsedMs,
+        transcript = transcript,
+        targetChanged = targetChanged,
+        target = target,
+        targetToken = targetToken,
+    )
 
     private fun failAllPending(reason: String) {
         for ((_, deferred) in pending) {
@@ -298,7 +379,12 @@ class RemoteClient(
                     }
                     attempt = 0
                     latency.set(-1)
-                    _state.value = ConnectionState.Connected(ready.serverName, null, ready.target)
+                    _state.value = ConnectionState.Connected(
+                        ready.serverName,
+                        null,
+                        ready.target,
+                        ready.transcriber,
+                    )
                     opened.complete(true)
                     startKeepalive(webSocket)
                 }
@@ -377,6 +463,8 @@ class RemoteClient(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 10_000L
         private const val ACK_TIMEOUT_MS = 8_000L
+        /** The receiver stops a transcription at 120 s; allow its ack to arrive. */
+        private const val AUDIO_ACK_TIMEOUT_MS = 130_000L
         private const val KEEPALIVE_INTERVAL_MS = 20_000L
     }
 }

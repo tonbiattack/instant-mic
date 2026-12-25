@@ -17,12 +17,22 @@ var ErrNoFocus = errors.New("no focused window")
 // process, which UIPI prevents us from typing into.
 var ErrElevatedTarget = errors.New("focused window belongs to an elevated process")
 
+// ErrPartialInput is returned when only part of the requested input was
+// injected (for example SendInput accepted some events and rejected the rest).
+// Part of the input has already taken effect, so callers must not retry the
+// operation automatically or undo a count that is no longer accurate.
+var ErrPartialInput = errors.New("input was only partially applied")
+
 // Status describes the injection target.
 type Status struct {
 	HasFocus bool
 	Title    string
 	Process  string
 	Elevated bool
+	// TargetID identifies the foreground window (for example the window
+	// handle). It changes when keyboard focus moves to another window and is
+	// empty when no window can be identified.
+	TargetID string
 }
 
 // Inserter types text and presses keys.
