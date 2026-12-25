@@ -25,6 +25,7 @@ import (
 	"github.com/tonbiattack/instant-mic/internal/input"
 	"github.com/tonbiattack/instant-mic/internal/netutil"
 	"github.com/tonbiattack/instant-mic/internal/server"
+	"github.com/tonbiattack/instant-mic/internal/transcribe"
 )
 
 func main() {
@@ -138,6 +139,7 @@ func run(args []string) error {
 		Logger:      logger,
 		Fingerprint: fingerprint,
 		Advertise:   advertiseFlag(!cfg.DisableDiscovery),
+		Transcriber: transcribe.NewHex(),
 		// Phone-initiated pairing: see pairRequestApprover.
 		OnPairRequest: pairRequestApprover(*trayMode),
 	})

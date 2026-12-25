@@ -31,6 +31,11 @@ object Tls {
         }
         return OkHttpClient.Builder()
             .sslSocketFactory(context.socketFactory, trustManager)
+            // The receiver is identified by the pinned fingerprint, not by a
+            // hostname: its self-signed certificate lists LAN addresses that
+            // change, and the stored address may be a Tailscale ormDNS
+            // address not present in the SAN at certificate creation time.
+            .hostnameVerifier { _, _ -> true }
             .connectTimeout(timeoutSeconds, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.MILLISECONDS) // WebSocket keepalives govern liveness
             .writeTimeout(timeoutSeconds, TimeUnit.SECONDS)

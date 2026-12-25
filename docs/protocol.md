@@ -4,15 +4,19 @@
 
 - エンドポイント: `wss://<PC>:8765/ws`（同一LANのみ。インターネットへ公開しない）
 - 文字コード: UTF-8 の JSON テキストフレーム
-- 1メッセージ 64 KiB まで
+- 1メッセージ 64 KiB まで（認証後の `audio` メッセージだけは 30 秒の録音を base64 で運ぶため最大 2 MiB）
 - 認証は接続直後の最初のフレームのみ。認証前は何も実行しない
 
 ## 接続と認証
 
 ```
 client → server  {"type":"auth","protocol":1,"deviceId":"…","deviceName":"Pixel","token":"…"}
-server → client  {"type":"ready","protocol":1,"serverName":"PC","serverId":"…","serverTime":1700000000000,"deviceId":"…","commandPrefix":"コマンド"}
+server → client  {"type":"ready","protocol":1,"serverName":"PC","serverId":"…","serverTime":1700000000000,"deviceId":"…","commandPrefix":"コマンド",
+                  "target":{"title":"メモ帳","process":"notepad.exe","ready":true,"elevated":false},
+                  "transcriber":{"provider":"hex","available":true,"version":"3.9.1","reason":""}}
 ```
+
+- `target` は接続時点のフォーカス先（advisory）。`transcriber` は PC 側の文字起こし機能の状態で、`available:false` のとき `reason` に理由が入る。古い受信アプリはどちらも省略する（アプリは「利用不可」として扱う）
 
 - `token` はペアリング時に発行される32バイトのランダム値。**ペアリングコードは接続には使わない**
 - 認証失敗時は `{"type":"error","code":"auth_failed"}` の後に切断する
@@ -139,10 +143,46 @@ server → client {"type":"ack","id":"op-…","ok":true,"applied":"erase","elaps
 {"type":"ack","id":"op-…","ok":true,"applied":"home>shift+end>delete","elapsedMs":3}
 {"type":"ack","id":"op-…","ok":false,"error":"入力先のウィンドウがありません"}
 {"type":"ack","id":"op-…","ok":true,"duplicate":true}
+{"type":"ack","id":"op-…","ok":true,"applied":"transcript","transcript":"こんにちは","targetChanged":true,
+ "target":{"title":"別ウィンドウ","process":"notepad.exe","ready":true,"elevated":false},"targetToken":"…"}
 ```
 
 `duplicate:true` は「同じ ID を実行済みなので、今回は実行していない」の意味。
 アプリは ACK を受け取るまで成功表示しない。
+
+文字起こし系の ACK には次が付く。
+
+| フィールド | 内容 |
+| --- | --- |
+| `transcript` | 文字起こし結果の生テキスト（`applied:"transcript"` のみ） |
+| `targetChanged` | 文字起こし中にフォーカスが変わった。**テキストはまだ入力していない** |
+| `target` | 現在のフォーカス先（`targetChanged` または新しい問い合わせのとき） |
+| `targetToken` | 文字起こし開始時に採用した入力先を指す不透明トークン（10分で失効） |
+
+### 文字起こし（PC の Hex）
+
+一連の流れは `transcribe`（入力先の確認）→ `audio`（録音の送信）→ `ack`（文字起こし結果）。3 メッセージとも `id` を持ち、`audio` は `transcribeId` で開始済みセッションに紐付く。
+
+```
+client → server {"type":"transcribe","id":"op-…","language":"ja"}
+server → client {"type":"ack","id":"op-…","ok":true,"applied":"transcribe","target":{…},"targetToken":"…"}
+
+client → server {"type":"audio","id":"op-…","transcribeId":"op-…","sampleRate":16000,"channels":1,"bits":16,"data":"<base64>"}
+server → client {"type":"ack","id":"op-…","ok":true,"applied":"transcript","transcript":"…","targetChanged":false,"target":{…},"targetToken":"…"}
+
+client → server {"type":"transcribeCancel","id":"op-…","transcribeId":"op-…"}
+server → client {"type":"ack","id":"op-…","ok":true,"applied":"cancel"}
+```
+
+- `language` は既定 `ja`（`^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$`）
+- 音声はモノラル 16 kHz PCM16 の base64。1回最大 30 秒（960,000 バイト）。形式が違うと `bad_audio`
+- `transcribe` は入力先があること（フォーカス中・管理者権限でない）を確認し、`targetToken` を発行する。入力先がなければ `ok:false`
+- PC 側は録音を一時 WAV にして Hex CLI（引数配列、終了コードと JSON version 6 を検証）へ渡す。モデル未準備・未導入・タイムアウトは理由付きの `ok:false`
+- 文字起こしは `id` 基準で at-most-once。同じ `id` の `audio` 再送は再実行しない
+- 認識結果は PC が入力せず、スマホへ返す。スマホがコマンドとして解釈し、入力先が変わっていなければ `targetToken` 付きで `text`/`key`/`erase` を送る
+- `targetToken` が付いた操作は、受信側で**現在の入力先が記録と同じときだけ実行する**。変わっていたら何も入力せず `ok:false`・`targetChanged:true`・`target` を返す（音声の「言い直し」も同じ）
+- `transcribe`/`audio`/`erase`/`key` の拒否は `bad_transcribe`/`bad_audio`/`bad_erase`/`bad_key`
+- `audio` の ACK 待ちは最大 120 秒（文字起こしの実行上限）
 
 ### エラー
 

@@ -10,6 +10,7 @@ import com.tonbiattack.instantmic.domain.KeyCommand
 import com.tonbiattack.instantmic.domain.KanaConverter
 import com.tonbiattack.instantmic.domain.TermDictionary
 import com.tonbiattack.instantmic.domain.TextShaper
+import com.tonbiattack.instantmic.domain.HexTranscriptPlanner
 import com.tonbiattack.instantmic.net.ConnectionPlanner
 import com.tonbiattack.instantmic.net.ConnectionState
 import com.tonbiattack.instantmic.net.DeliveryResult
@@ -23,9 +24,12 @@ import com.tonbiattack.instantmic.net.PairingException
 import com.tonbiattack.instantmic.net.ReconnectPolicy
 import com.tonbiattack.instantmic.net.RemoteClient
 import com.tonbiattack.instantmic.protocol.DeviceIds
+import com.tonbiattack.instantmic.protocol.FocusTarget
+import com.tonbiattack.instantmic.protocol.OperationIds
 import com.tonbiattack.instantmic.protocol.PairingPayload
 import com.tonbiattack.instantmic.speech.HapticCue
 import com.tonbiattack.instantmic.speech.Haptics
+import com.tonbiattack.instantmic.speech.HexRecorder
 import com.tonbiattack.instantmic.speech.IncrementalMode
 import com.tonbiattack.instantmic.speech.IncrementalFinish
 import com.tonbiattack.instantmic.speech.LiveTranscript
@@ -37,6 +41,7 @@ import com.tonbiattack.instantmic.speech.SilenceMode
 import com.tonbiattack.instantmic.speech.SpeechRecognizerController
 import com.tonbiattack.instantmic.speech.SpeechState
 import com.tonbiattack.instantmic.speech.Transcript
+import com.tonbiattack.instantmic.speech.TranscriptionSource
 import com.tonbiattack.instantmic.speech.isActive
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -74,7 +79,22 @@ sealed interface LastAction {
     data class Revision(val preview: String) : LastAction
 
     /** A destructive command is waiting for a second tap. */
-    data class ConfirmCommand(val command: KeyCommand) : LastAction
+    data class ConfirmCommand(
+        val command: KeyCommand,
+        /** Window token from a PC-side transcription, so the retry keeps the binding. */
+        val targetToken: String? = null,
+        val raw: String = "",
+    ) : LastAction
+
+    /** The PC transcribed a recording, but the focus window changed or was unknown. */
+    data class ConfirmTranscription(
+        val text: String,
+        val target: FocusTarget,
+        val raw: String = "",
+    ) : LastAction
+
+    /** A neutral status message (for example a cancelled recording). */
+    data class Notice(val message: String) : LastAction
 }
 
 data class UiState(
@@ -128,14 +148,26 @@ data class UiState(
      * turning on when typing into an AI chat where an accidental Enter sends.
      */
     val confirmDestructive: Boolean = false,
+    /** Which engine turns speech into text: Android ASR or PC-side Hex. */
+    val transcriptionSource: TranscriptionSource = TranscriptionSource.Android,
     /** Text typed so far in the current utterance by incremental sending. */
     val incrementalProgress: String = "",
+    /** PC-side recording state used when the Hex transcription source is selected. */
+    val hex: HexState = HexState(),
 ) {
     val commandHint: String
         get() = "「コマンド、エンター」Enter / 「コマンド、改行」Shift+Enter / 「コマンド、削除」Backspace"
 
     /** True when a stored pairing exists and reconnecting on its own is unsafe. */
     val repairRequired: Boolean get() = needsRepair != null
+
+    /** True while either speech recognition or Hex recording is in progress. */
+    val listening: Boolean
+        get() = if (transcriptionSource == TranscriptionSource.Hex) {
+            hex.phase != HexPhase.Idle
+        } else {
+            speech.isActive
+        }
 }
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -187,6 +219,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Orders settled phrases and final results into one consumer. */
     private val eventQueue = SpeechEventQueue()
 
+    /** Records microphone audio in memory for the PC-side Hex flow. */
+    private val hexRecorder = HexRecorder()
+
+    /** The coroutine waiting for the begin acknowledgement of the Hex flow. */
+    private var hexBeginJob: Job? = null
+
+    /** The coroutine driving the current Hex transcription. */
+    private var hexJob: Job? = null
+
+    /** Operation ID of the current PC transcription session. */
+    private var hexTranscribeId: String? = null
+
+    /** Incremented to invalidate stale Hex callbacks; a stale session does nothing. */
+    private var hexSession = 0
+
     /** Delay before the undo text is written, so one utterance writes once. */
     private companion object {
         const val LAST_TEXT_SAVE_DELAY_MS = 400L
@@ -225,6 +272,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     hiraganaOutput = stored.hiraganaOutput,
                     userTerms = stored.userTerms,
                     confirmDestructive = stored.confirmDestructive,
+                    transcriptionSource = stored.transcriptionSource,
                 )
                 speech.setContinuous(stored.continuousListening)
                 speech.updateOptions(recognitionOptions())
@@ -336,10 +384,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun shouldAutoStart(): Boolean = _ui.value.autoStartListening
 
     /** True when a tap may start the microphone right now. */
-    fun canStartListening(): Boolean = _ui.value.microphoneGranted && !speech.state.value.isActive
+    fun canStartListening(): Boolean = _ui.value.microphoneGranted && !_ui.value.listening
 
     /** One tap on the microphone button: start or stop listening. */
     fun toggleListening() {
+        if (_ui.value.transcriptionSource == TranscriptionSource.Hex) {
+            toggleHex()
+            return
+        }
         if (speech.state.value.isActive) {
             speech.stop()
             return
@@ -360,6 +412,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Explicit stop, also used when the activity goes to the background. */
     fun stopListening() {
+        if (_ui.value.transcriptionSource == TranscriptionSource.Hex) {
+            // Background recording stays out of scope. A transcription that is
+            // already on the PC keeps running: the microphone is closed, and
+            // the result is shown when the screen returns.
+            val phase = _ui.value.hex.phase
+            if (phase == HexPhase.Recording || phase == HexPhase.Starting) {
+                cancelHex(LastAction.Notice("録音を中断しました"))
+            }
+            resumeOnReturn = false
+            return
+        }
         // Remember that the user had the loop on, so returning to the screen can
         // resume it. Background recording is out of scope, so this is the only
         // way "tap the tile, look something up, come back" stays quick.
@@ -374,6 +437,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * explicit stop must stay stopped.
      */
     fun resumeListeningIfNeeded() {
+        if (_ui.value.transcriptionSource == TranscriptionSource.Hex) return
         if (!resumeOnReturn) return
         resumeOnReturn = false
         if (!_ui.value.microphoneGranted) return
@@ -388,7 +452,284 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun cancelListening() {
+        if (_ui.value.transcriptionSource == TranscriptionSource.Hex) {
+            val phase = _ui.value.hex.phase
+            if (phase == HexPhase.Recording || phase == HexPhase.Starting) {
+                cancelHex(LastAction.None)
+            }
+            return
+        }
         speech.cancel()
+    }
+
+    // ---- PC-side (Hex) recording -------------------------------------------
+
+    /** Selects the speech engine; stops any active session so they never overlap. */
+    fun setTranscriptionSource(source: TranscriptionSource) {
+        if (_ui.value.transcriptionSource == source) return
+        if (speech.state.value.isActive) speech.cancel()
+        cancelHex(LastAction.None)
+        _ui.value = _ui.value.copy(
+            transcriptionSource = source,
+            lastAction = LastAction.None,
+            alternatives = emptyList(),
+            incrementalProgress = "",
+            liveTranscript = null,
+            userTerms = _ui.value.userTerms,
+        )
+        viewModelScope.launch { settings.setTranscriptionSource(source) }
+    }
+
+    private fun toggleHex() {
+        when (_ui.value.hex.phase) {
+            HexPhase.Idle -> startHex()
+            HexPhase.Starting -> cancelHex(LastAction.Notice("録音をやめました"))
+            HexPhase.Recording -> finishHexRecording(hexSession)
+            HexPhase.Transcribing -> cancelHex(LastAction.Notice("文字起こしを中断しました"))
+        }
+    }
+
+    private fun startHex() {
+        val state = _ui.value
+        if (!state.microphoneGranted) {
+            _ui.value = state.copy(
+                speech = SpeechState.Failed("マイク権限を許可してください", retryable = false),
+            )
+            return
+        }
+        val connected = state.connection as? ConnectionState.Connected
+        if (connected == null) {
+            _ui.value = state.copy(
+                lastAction = LastAction.Failed("文字起こし", "PCに接続していません"),
+            )
+            return
+        }
+        val transcriber = connected.transcriber
+        if (!transcriber.available) {
+            _ui.value = state.copy(
+                lastAction = LastAction.Failed(
+                    "文字起こし",
+                    transcriber.reason.ifEmpty {
+                        "PCの受信アプリがHex文字起こしに対応していません。PC側の受信アプリを更新してください。"
+                    },
+                ),
+            )
+            return
+        }
+
+        val session = ++hexSession
+        val transcribeId = OperationIds.next()
+        hexTranscribeId = transcribeId
+        _ui.value = state.copy(
+            hex = HexState(HexPhase.Starting),
+            lastAction = LastAction.None,
+            alternatives = emptyList(),
+            incrementalProgress = "",
+            liveTranscript = null,
+        )
+        hexBeginJob = viewModelScope.launch {
+            val begin = remote.sendTranscribe(operationId = transcribeId)
+            if (session != hexSession) return@launch
+            if (!begin.ok && !begin.duplicate) {
+                hexTranscribeId = null
+                _ui.value = _ui.value.copy(
+                    hex = HexState(),
+                    lastAction = LastAction.Failed(
+                        "文字起こし",
+                        begin.error ?: "文字起こしを開始できませんでした",
+                    ),
+                )
+                return@launch
+            }
+            // Open the microphone only after the PC captured the target window.
+            updateTarget(begin.target)
+            val started = hexRecorder.start(viewModelScope) {
+                finishHexRecording(session)
+            }
+            if (session != hexSession) {
+                if (started) hexRecorder.cancelNow()
+                return@launch
+            }
+            if (!started) {
+                _ui.value = _ui.value.copy(
+                    hex = HexState(),
+                    lastAction = LastAction.Failed(
+                        "文字起こし",
+                        "録音を開始できませんでした。マイク権限と端末のマイクを確認してください",
+                    ),
+                )
+                hexTranscribeId?.let { id ->
+                    launch { remote.sendTranscribeCancel(id) }
+                }
+                hexTranscribeId = null
+                return@launch
+            }
+            _ui.value = _ui.value.copy(hex = HexState(HexPhase.Recording))
+            haptics.play(HapticCue.Ready, _ui.value.hapticsEnabled)
+        }
+    }
+
+    private fun finishHexRecording(session: Int) {
+        if (session != hexSession) return
+        if (_ui.value.hex.phase != HexPhase.Recording) return
+        // Leave Recording before launching the coroutine, so a second tap (or a
+        // racing limit callback) can never stop and send the same recording twice.
+        _ui.value = _ui.value.copy(
+            hex = HexState(HexPhase.Transcribing),
+            busy = true,
+            lastAction = LastAction.Sending("文字起こし"),
+        )
+        haptics.play(HapticCue.SpeechEnd, _ui.value.hapticsEnabled)
+        val transcribeId = hexTranscribeId
+        hexJob = viewModelScope.launch {
+            val pcm = hexRecorder.stop()
+            if (session != hexSession) return@launch
+            if (pcm == null || pcm.isEmpty()) {
+                _ui.value = _ui.value.copy(
+                    hex = HexState(),
+                    busy = false,
+                    lastAction = LastAction.Failed(
+                        "文字起こし",
+                        "録音できませんでした。マイク権限と端末のマイクを確認してください",
+                    ),
+                )
+                if (transcribeId != null) {
+                    launch { remote.sendTranscribeCancel(transcribeId) }
+                }
+                hexTranscribeId = null
+                return@launch
+            }
+            if (transcribeId == null) {
+                _ui.value = _ui.value.copy(
+                    hex = HexState(),
+                    busy = false,
+                    lastAction = LastAction.Failed("文字起こし", "文字起こしの開始情報が見つかりませんでした"),
+                )
+                return@launch
+            }
+            val result = remote.sendAudio(transcribeId, pcm)
+            if (session != hexSession) return@launch
+            handleHexResult(result)
+        }
+    }
+
+    private suspend fun handleHexResult(result: DeliveryResult) {
+        if (!result.ok && !result.duplicate) {
+            _ui.value = _ui.value.copy(
+                hex = HexState(),
+                busy = false,
+                lastAction = LastAction.Failed(
+                    "文字起こし",
+                    result.error ?: "PC側で文字起こしに失敗しました",
+                ),
+            )
+            return
+        }
+        val text = result.transcript
+        if (text.isNullOrBlank()) {
+            _ui.value = _ui.value.copy(
+                hex = HexState(),
+                busy = false,
+                lastAction = LastAction.Failed("文字起こし", "音声が聞き取れませんでした"),
+            )
+            return
+        }
+        val target = result.target
+        val changed = result.targetChanged ||
+            target == null ||
+            !target.ready ||
+            target.elevated
+        _ui.value = _ui.value.copy(
+            hex = HexState(),
+            busy = false,
+            lastTranscript = text,
+        )
+        updateTarget(target)
+        if (changed) {
+            // The window moved (or the PC could not report one): never type
+            // automatically. Ask, showing what was transcribed and where it
+            // would go.
+            _ui.value = _ui.value.copy(
+                lastAction = LastAction.ConfirmTranscription(
+                    text = text,
+                    target = target ?: FocusTarget(ready = false),
+                    raw = text,
+                ),
+            )
+            return
+        }
+        applyHexTranscript(text, result.targetToken)
+    }
+
+    /** Plans and sends one PC-side transcript, keeping token-bound window checks. */
+    private suspend fun applyHexTranscript(raw: String, targetToken: String?) {
+        val state = _ui.value
+        val prefix = state.pairing?.commandPrefix ?: CommandParser.DEFAULT_PREFIX
+        val plan = HexTranscriptPlanner.plan(raw, prefix, state.customCommands) { shapeFinal(it) }
+        when (plan) {
+            HexTranscriptPlanner.Plan.Empty -> {
+                _ui.value = _ui.value.copy(lastAction = LastAction.NoCommand(raw))
+            }
+
+            is HexTranscriptPlanner.Plan.Refused -> {
+                _ui.value = _ui.value.copy(
+                    lastAction = LastAction.Failed(
+                        plan.text.take(40),
+                        "コマンドとして解釈される可能性があるため入力しません",
+                    ),
+                )
+            }
+
+            is HexTranscriptPlanner.Plan.UnknownCommand -> {
+                _ui.value = _ui.value.copy(
+                    lastAction = LastAction.UnknownCommand(preview = raw, raw = plan.raw),
+                )
+            }
+
+            is HexTranscriptPlanner.Plan.Literal -> {
+                val text = toKanaIfEnabled(plan.text)
+                if (!HexTranscriptPlanner.isStillLiteral(text, prefix, state.customCommands)) {
+                    _ui.value = _ui.value.copy(
+                        lastAction = LastAction.Failed(
+                            text.take(40),
+                            "コマンドとして解釈される可能性があるため入力しません",
+                        ),
+                    )
+                    return
+                }
+                sendText(text, targetToken = targetToken)
+            }
+
+            is HexTranscriptPlanner.Plan.Key -> sendKey(plan.command, raw, targetToken = targetToken)
+            is HexTranscriptPlanner.Plan.Erase -> sendErase(targetToken = targetToken)
+        }
+    }
+
+    /**
+     * Aborts the Hex flow and releases the microphone. Any PC-side session is
+     * cancelled too, so a cancelled recording does not keep transcribing.
+     */
+    private fun cancelHex(action: LastAction) {
+        val transcribeId = hexTranscribeId
+        cancelHexInternal()
+        if (transcribeId != null) {
+            viewModelScope.launch { remote.sendTranscribeCancel(transcribeId) }
+        }
+        _ui.value = _ui.value.copy(
+            hex = HexState(),
+            busy = false,
+            lastAction = action,
+        )
+    }
+
+    private fun cancelHexInternal() {
+        hexSession++
+        hexBeginJob?.cancel()
+        hexJob?.cancel()
+        hexBeginJob = null
+        hexJob = null
+        hexTranscribeId = null
+        hexRecorder.cancelNow()
     }
 
     fun dismissAction() {
@@ -479,7 +820,32 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun confirmPendingCommand() {
         val pending = _ui.value.lastAction as? LastAction.ConfirmCommand ?: return
         _ui.value = _ui.value.copy(lastAction = LastAction.None)
-        viewModelScope.launch { sendKey(pending.command, pending.command.label) }
+        viewModelScope.launch {
+            sendKey(
+                pending.command,
+                pending.raw.ifEmpty { pending.command.label },
+                targetToken = pending.targetToken,
+            )
+        }
+    }
+
+    /** Sends a PC-side transcription the user explicitly confirmed after a window change. */
+    fun confirmPendingTranscription() {
+        val pending = _ui.value.lastAction as? LastAction.ConfirmTranscription ?: return
+        _ui.value = _ui.value.copy(lastAction = LastAction.None)
+        viewModelScope.launch {
+            // The window is no longer verifiable, so the retry sends without
+            // the captured-window token and reaches whatever window is in front.
+            applyHexTranscript(pending.raw, targetToken = null)
+        }
+    }
+
+    /** Discards a confirmed transcription without typing anything. */
+    fun cancelPendingTranscription() {
+        val pending = _ui.value.lastAction as? LastAction.ConfirmTranscription ?: return
+        _ui.value = _ui.value.copy(
+            lastAction = LastAction.Failed(pending.text.take(40), "文字起こしを入力しませんでした"),
+        )
     }
 
     /** Discards a destructive command without running it. */
@@ -1029,7 +1395,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * instead of being replaced; otherwise 「言い直し」 would only remove the
      * tail.
      */
-    private suspend fun sendText(text: String, literal: Boolean = false, continuePrevious: Boolean = false) {
+    private suspend fun sendText(
+        text: String,
+        literal: Boolean = false,
+        continuePrevious: Boolean = false,
+        targetToken: String? = null,
+    ) {
         if (text.length > CommandParser.MAX_TEXT_LENGTH) {
             _ui.value = _ui.value.copy(
                 lastAction = LastAction.Failed(text.take(40), "文字数が多すぎます（${CommandParser.MAX_TEXT_LENGTH}文字まで）"),
@@ -1037,7 +1408,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             return
         }
         _ui.value = _ui.value.copy(lastAction = LastAction.Sending(text), busy = true)
-        val result = remote.sendText(text, literal = literal)
+        val result = remote.sendText(text, literal = literal, targetToken = targetToken)
+        updateTarget(result.target)
         if (result.ok || result.duplicate) {
             val combined = if (continuePrevious) _ui.value.lastText + text else text
             // The undo record keeps only what the receiver can still remove, and
@@ -1057,16 +1429,19 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun sendKey(command: KeyCommand, transcript: String) {
+    private suspend fun sendKey(command: KeyCommand, transcript: String, targetToken: String? = null) {
         // A destructive command can be confirmed first. The pending command is
         // kept in the UI state so the user confirms with a tap, not by speaking
         // again (which the recognizer could mishear in the same way).
         if (_ui.value.confirmDestructive && command.isDestructive) {
-            _ui.value = _ui.value.copy(lastAction = LastAction.ConfirmCommand(command))
+            _ui.value = _ui.value.copy(
+                lastAction = LastAction.ConfirmCommand(command, targetToken = targetToken, raw = transcript),
+            )
             return
         }
         _ui.value = _ui.value.copy(lastAction = LastAction.Sending(transcript), busy = true)
-        val result = remote.sendKey(command.wire, count = command.count)
+        val result = remote.sendKey(command.wire, count = command.count, targetToken = targetToken)
+        updateTarget(result.target)
         val ok = result.ok || result.duplicate
         if (ok) {
             // A key action moves the caret or edits text, so the previous
@@ -1090,6 +1465,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         else -> LastAction.Failed(preview, result.error ?: "送信に失敗しました")
     }
 
+    /** Keeps the connection card's target in step with the receiver's latest report. */
+    private fun updateTarget(target: FocusTarget?) {
+        if (target == null) return
+        val connection = _ui.value.connection as? ConnectionState.Connected ?: return
+        _ui.value = _ui.value.copy(connection = connection.copy(target = target))
+    }
+
     /**
      * Asks the receiver to undo the last insertion.
      *
@@ -1097,7 +1479,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * count against its own record, so a key command or another client in
      * between makes the erase fail instead of deleting the wrong amount.
      */
-    private suspend fun sendErase() {
+    private suspend fun sendErase(targetToken: String? = null) {
         val last = _ui.value.lastText
         if (last.isEmpty()) {
             _ui.value = _ui.value.copy(
@@ -1110,7 +1492,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val count = last.codePointCount(0, last.length)
         _ui.value = _ui.value.copy(lastAction = LastAction.Sending("言い直し"), busy = true)
-        val result = remote.sendErase(count)
+        val result = remote.sendErase(count, targetToken = targetToken)
+        updateTarget(result.target)
         if (result.ok || result.duplicate) {
             // The text is gone, so it must not be undone twice.
             persistLastText("")
@@ -1201,6 +1584,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             discovery.stop()
             settings.clearPairing()
             speech.stop()
+            cancelHex(LastAction.None)
             _ui.value = _ui.value.copy(
                 lastAction = LastAction.None,
                 speech = SpeechState.Idle,
@@ -1219,6 +1603,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         discovery.stop()
         remote.stop()
         speech.release()
+        hexRecorder.release()
         eventQueue.close()
     }
 }

@@ -64,7 +64,7 @@ import com.tonbiattack.instantmic.speech.RecognitionAlternative
 import com.tonbiattack.instantmic.speech.RecognitionEngine
 import com.tonbiattack.instantmic.speech.SilenceMode
 import com.tonbiattack.instantmic.speech.SpeechState
-import com.tonbiattack.instantmic.speech.isActive
+import com.tonbiattack.instantmic.speech.TranscriptionSource
 
 object TestTags {
     const val MIC_BUTTON = "mic_button"
@@ -87,6 +87,9 @@ object TestTags {
     const val HELP_SCREEN = "help_screen"
     const val HELP_LOADING = "help_loading"
     const val HELP_ERROR = "help_error"
+    const val TRANSCRIPTION_SOURCE = "transcription_source"
+    const val TRANSCRIBER_STATUS = "transcriber_status"
+    const val CONFIRM_TRANSCRIPTION = "confirm_transcription"
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -116,7 +119,7 @@ fun MainScreen(
                     // user needs is the setup steps, and they have no PC yet.
                     TextButton(
                         onClick = {
-                            if (!showHelp && state.speech.isActive) viewModel.toggleListening()
+                            if (!showHelp && state.listening) viewModel.toggleListening()
                             showHelp = !showHelp
                             if (showHelp) showCommands = false
                         },
@@ -129,7 +132,7 @@ fun MainScreen(
                             onClick = {
                                 // Editing settings while the microphone is open would
                                 // keep recording behind the panel, so stop first.
-                                if (!showCommands && state.speech.isActive) viewModel.toggleListening()
+                                if (!showCommands && state.listening) viewModel.toggleListening()
                                 showCommands = !showCommands
                             },
                         ) {
@@ -181,6 +184,7 @@ fun MainScreen(
                         onIncrementalChange = viewModel::setIncrementalMode,
                         onTermDictionaryChange = viewModel::setTermDictionary,
                         onHiraganaChange = viewModel::setHiraganaOutput,
+                        onSourceChange = viewModel::setTranscriptionSource,
                         onSaveTerm = viewModel::saveUserTerm,
                         onDeleteTerm = viewModel::deleteUserTerm,
                         onConfirmChange = viewModel::setConfirmDestructive,
@@ -212,6 +216,8 @@ fun MainScreen(
                         onDismiss = viewModel::dismissAction,
                         onConfirmCommand = viewModel::confirmPendingCommand,
                         onCancelCommand = viewModel::cancelPendingCommand,
+                        onConfirmTranscription = viewModel::confirmPendingTranscription,
+                        onCancelTranscription = viewModel::cancelPendingTranscription,
                     )
                     CapabilityNotice(state)
                     Spacer(Modifier.height(24.dp))
@@ -256,7 +262,7 @@ private fun ConnectionCard(
                 Text(
                     "入力先: $targetLabel",
                     style = MaterialTheme.typography.bodySmall,
-                    color = if (target != null && (!target.ready || target.elevated)) {
+                    color = if (!target.ready || target.elevated) {
                         MaterialTheme.colorScheme.error
                     } else {
                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -329,6 +335,66 @@ private data class MicVisual(
 @Composable
 private fun micVisual(state: UiState): MicVisual {
     val scheme = MaterialTheme.colorScheme
+    if (state.transcriptionSource == TranscriptionSource.Hex) {
+        return when (state.hex.phase) {
+            HexPhase.Starting -> MicVisual(
+                label = "準備しています…",
+                detail = "PCの入力先を確認しています",
+                active = true,
+                column = scheme.onTertiaryContainer,
+                container = scheme.tertiaryContainer,
+            )
+
+            HexPhase.Recording -> MicVisual(
+                label = "話してください",
+                detail = "録音中 — タップで停止（最大30秒）",
+                active = true,
+                column = scheme.onError,
+                container = scheme.error,
+            )
+
+            HexPhase.Transcribing -> MicVisual(
+                label = "文字起こし中…",
+                detail = "PCのHexで処理しています。タップで中断できます",
+                active = true,
+                column = scheme.onSecondaryContainer,
+                container = scheme.secondaryContainer,
+            )
+
+            HexPhase.Idle -> {
+                val transcriber = (state.connection as? ConnectionState.Connected)?.transcriber
+                when {
+                    !state.microphoneGranted -> MicVisual(
+                        label = "マイクを許可して開始",
+                        detail = "タップすると権限の確認が出ます",
+                        active = false,
+                        column = scheme.onPrimary,
+                        container = scheme.primary,
+                    )
+
+                    state.connection !is ConnectionState.Connected -> MicVisual(
+                        label = "タップして話す",
+                        detail = "PCに接続するとHexで文字起こしできます",
+                        active = false,
+                        column = scheme.onPrimary,
+                        container = scheme.primary,
+                    )
+
+                    else -> MicVisual(
+                        label = "タップして話す",
+                        detail = if (transcriber?.available == true) {
+                            "録音してPCのHexで文字起こしします（最大30秒）"
+                        } else {
+                            "PCのHexを利用できません — コマンド画面で状態を確認してください"
+                        },
+                        active = false,
+                        column = scheme.onPrimary,
+                        container = scheme.primary,
+                    )
+                }
+            }
+        }
+    }
     val speech = state.speech
     return when {
         speech is SpeechState.Listening -> MicVisual(
@@ -400,7 +466,8 @@ private fun MicrophonePanel(
 ) {
     val visual = micVisual(state)
     val speech = state.speech
-    val active = speech.isActive
+    val active = state.listening
+    val hex = state.transcriptionSource == TranscriptionSource.Hex
 
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -433,7 +500,7 @@ private fun MicrophonePanel(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (speech is SpeechState.Processing) {
+                if (speech is SpeechState.Processing || state.hex.phase == HexPhase.Starting) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(26.dp),
                         strokeWidth = 2.dp,
@@ -467,8 +534,9 @@ private fun MicrophonePanel(
         )
         if (active) {
             Text(
-                "認識結果は確定後のみ送信されます",
+                if (hex) "録音はPCへ送られ、処理後に一時ファイルは削除されます" else "認識結果は確定後のみ送信されます",
                 style = MaterialTheme.typography.bodySmall,
+                textAlign = TextAlign.Center,
             )
         }
         if (!active && state.lastAction is LastAction.None && state.lastText.isNotEmpty()) {
@@ -547,6 +615,8 @@ internal fun ActionStatus(
     onDismiss: () -> Unit,
     onConfirmCommand: () -> Unit,
     onCancelCommand: () -> Unit,
+    onConfirmTranscription: () -> Unit = {},
+    onCancelTranscription: () -> Unit = {},
 ) {
     val action = state.lastAction
     if (action is LastAction.None) return
@@ -568,6 +638,9 @@ internal fun ActionStatus(
             "入力済みの部分を認識結果が修正しました。PCの文を確認してください: ${action.preview.take(60)}" to true
         is LastAction.ConfirmCommand ->
             "「${action.command.label}」を実行しますか？" to false
+        is LastAction.ConfirmTranscription ->
+            "入力先のウィンドウが変わったため、まだ入力していません。" to false
+        is LastAction.Notice -> action.message to false
     }
     if (action is LastAction.ConfirmCommand) {
         Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
@@ -584,6 +657,33 @@ internal fun ActionStatus(
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = onConfirmCommand) { Text("実行する") }
                     OutlinedButton(onClick = onCancelCommand) { Text("やめる") }
+                }
+            }
+        }
+        return
+    }
+    if (action is LastAction.ConfirmTranscription) {
+        Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer)) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "入力先のウィンドウが変わったため、まだ入力していません。",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier
+                        .testTag(TestTags.ACTION_STATUS)
+                        .testTag(TestTags.CONFIRM_TRANSCRIPTION),
+                )
+                Text(
+                    "文字起こし: ${action.text}",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Text("現在の入力先: ${action.target.label()}", style = MaterialTheme.typography.bodySmall)
+                Text(
+                    "この内容を現在の入力先へ入力しますか？",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = onConfirmTranscription) { Text("入力する") }
+                    OutlinedButton(onClick = onCancelTranscription) { Text("やめる") }
                 }
             }
         }
@@ -639,7 +739,35 @@ internal fun ActionStatus(
 }
 
 @Composable
+private fun HexTranscriberNotice(state: UiState) {
+    val connected = state.connection as? ConnectionState.Connected
+    val transcriber = connected?.transcriber
+    val (message, isError) = when {
+        connected == null -> "PCに接続すると、Hexによる文字起こしを利用できます。" to false
+        transcriber == null || !transcriber.available -> {
+            val reason = transcriber?.reason?.takeIf { it.isNotBlank() }
+                ?: "PCの受信アプリがHex文字起こしに対応していません。PC側の受信アプリを更新してください。"
+            reason to true
+        }
+        else -> {
+            val version = transcriber.version.takeIf { it.isNotBlank() }?.let { "（Hex $it）" } ?: ""
+            "PCのHexで文字起こしできます$version。録音はPCへ送られ、処理後に一時ファイルは削除されます。" to false
+        }
+    }
+    Text(
+        message,
+        style = MaterialTheme.typography.bodySmall,
+        color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.testTag(TestTags.TRANSCRIBER_STATUS),
+    )
+}
+
+@Composable
 private fun CapabilityNotice(state: UiState) {
+    if (state.transcriptionSource == TranscriptionSource.Hex) {
+        HexTranscriberNotice(state)
+        return
+    }
     val capability = state.capability
     if (!capability.available) {
         Text(
@@ -692,6 +820,7 @@ private fun CommandsPanel(
     onIncrementalChange: (IncrementalMode) -> Unit,
     onTermDictionaryChange: (Boolean) -> Unit,
     onHiraganaChange: (Boolean) -> Unit,
+    onSourceChange: (TranscriptionSource) -> Unit,
     onSaveTerm: (String, String) -> String?,
     onDeleteTerm: (String) -> Unit,
     onConfirmChange: (Boolean) -> Unit,
@@ -740,6 +869,24 @@ private fun CommandsPanel(
             "同じ発話でも、認識方式や辞書によって誤変換の数が変わります。切り替えたら同じ文を読み上げて比べてください。",
             style = MaterialTheme.typography.bodySmall,
         )
+        Text("文字起こしの方法", style = MaterialTheme.typography.titleSmall)
+        for (source in TranscriptionSource.entries) {
+            ChoiceRow(
+                label = source.label,
+                description = when (source) {
+                    TranscriptionSource.Android ->
+                        "Android の音声認識を使います（既定）。音声は端末内または Android の認識サービスで処理されます。"
+                    TranscriptionSource.Hex ->
+                        "音声を録音してPCへ送り、PCの Hex で文字起こしします。Hex が未導入でも Android の認識は上の選択でそのまま使えます。"
+                },
+                selected = state.transcriptionSource == source,
+                onClick = { onSourceChange(source) },
+                modifier = Modifier.testTag(TestTags.TRANSCRIPTION_SOURCE),
+            )
+        }
+        if (state.transcriptionSource == TranscriptionSource.Hex) {
+            HexTranscriberNotice(state)
+        }
         Text("認識方式", style = MaterialTheme.typography.titleSmall)
         for (engine in RecognitionEngine.entries) {
             ChoiceRow(
@@ -915,6 +1062,7 @@ private fun ChoiceRow(
     description: String,
     selected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Card(
         colors = CardDefaults.cardColors(
@@ -924,7 +1072,7 @@ private fun ChoiceRow(
                 MaterialTheme.colorScheme.surfaceVariant
             },
         ),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
     ) {

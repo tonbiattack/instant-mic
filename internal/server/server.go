@@ -17,6 +17,7 @@ import (
 
 	"github.com/tonbiattack/instant-mic/internal/config"
 	"github.com/tonbiattack/instant-mic/internal/input"
+	"github.com/tonbiattack/instant-mic/internal/transcribe"
 )
 
 // Config configures the receiver.
@@ -39,6 +40,10 @@ type Config struct {
 	// disables phone-initiated pairing (the request is refused), because
 	// approval must always be a human action on the PC.
 	OnPairRequest func(PairRequest) bool
+	// Transcriber is the optional local speech-to-text provider (for example
+	// the Hex CLI). Leaving it nil disables PC-side transcription; the phone
+	// keeps using Android speech recognition.
+	Transcriber transcribe.Transcriber
 }
 
 // Event is an observation for the UI log.
@@ -58,6 +63,11 @@ type Server struct {
 	onEvent  func(Event)
 	onClient func(int)
 	dedupe   *dedupe
+	// transcriber is nil when the PC cannot transcribe locally.
+	transcriber transcribe.Transcriber
+	// transcribeQueue limits concurrently running engines to one, so a second
+	// recording waits for the first instead of overloading the CPU.
+	transcribeQueue chan struct{}
 
 	// requests holds phone-initiated pairing requests awaiting a decision.
 	requests     *PairRequestStore
@@ -110,6 +120,8 @@ func New(cfg Config) *Server {
 		onEvent:       cfg.OnEvent,
 		onClient:      cfg.OnClients,
 		dedupe:        newDedupe(10*time.Minute, 1024),
+		transcriber:   cfg.Transcriber,
+		transcribeQueue: make(chan struct{}, 1),
 		fingerprint:   cfg.Fingerprint,
 		advertise:     advertise,
 		requests:      NewPairRequestStore(),
