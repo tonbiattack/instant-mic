@@ -751,7 +751,7 @@ private fun HexTranscriberNotice(state: UiState) {
         }
         else -> {
             val version = transcriber.version.takeIf { it.isNotBlank() }?.let { "（Hex $it）" } ?: ""
-            "PCのHexで文字起こしできます$version。録音はPCへ送られ、処理後に一時ファイルは削除されます。" to false
+            "PCのHexで文字起こしできます$version。録音はPCへ送られ、処理後に一時ファイルは削除されます。1回の録音ごとに処理するため、結果まで時間がかかることがあります（連続入力はAndroidの音声認識）。" to false
         }
     }
     Text(
@@ -834,9 +834,14 @@ private fun CommandsPanel(
         Text("音声入力の設定", style = MaterialTheme.typography.titleLarge)
         SettingSwitch(
             title = "連続音声入力",
-            description = "停止するまで、発話ごとに自動で聞き取りを再開します。",
+            description = if (state.transcriptionSource == TranscriptionSource.Hex) {
+                "PCのHex文字起こしでは1回ずつ録音します。連続入力はAndroidの音声認識で使えます。"
+            } else {
+                "停止するまで、発話ごとに自動で聞き取りを再開します。"
+            },
             checked = state.continuousListening,
             onChange = onContinuousChange,
+            enabled = state.transcriptionSource != TranscriptionSource.Hex,
         )
         SettingSwitch(
             title = "開始・終了の振動",
@@ -887,33 +892,35 @@ private fun CommandsPanel(
         if (state.transcriptionSource == TranscriptionSource.Hex) {
             HexTranscriberNotice(state)
         }
-        Text("認識方式", style = MaterialTheme.typography.titleSmall)
-        for (engine in RecognitionEngine.entries) {
-            ChoiceRow(
-                label = engine.label,
-                description = when (engine) {
-                    RecognitionEngine.OnDevice ->
-                        "音声を端末内で処理します。対応端末では速く、通信も不要です（オフライン指定が無視される場合があります）。"
-                    RecognitionEngine.System ->
-                        "Android の既定サービスを使います。ネットワーク認識の方が精度が高いことがあります（音声が送信されます）。"
-                },
-                selected = state.recognitionEngine == engine,
-                onClick = { onEngineChange(engine) },
-            )
-        }
+        if (state.transcriptionSource == TranscriptionSource.Android) {
+            Text("認識方式", style = MaterialTheme.typography.titleSmall)
+            for (engine in RecognitionEngine.entries) {
+                ChoiceRow(
+                    label = engine.label,
+                    description = when (engine) {
+                        RecognitionEngine.OnDevice ->
+                            "音声を端末内で処理します。対応端末では速く、通信も不要です（オフライン指定が無視される場合があります）。"
+                        RecognitionEngine.System ->
+                            "Android の既定サービスを使います。ネットワーク認識の方が精度が高いことがあります（音声が送信されます）。"
+                    },
+                    selected = state.recognitionEngine == engine,
+                    onClick = { onEngineChange(engine) },
+                )
+            }
 
-        Text("話し終わりまでの待ち時間", style = MaterialTheme.typography.titleSmall)
-        for (mode in SilenceMode.entries) {
-            ChoiceRow(
-                label = mode.label,
-                description = when (mode) {
-                    SilenceMode.Fast -> "短い間で確定します。短文向け。"
-                    SilenceMode.Standard -> "既定。およそ1.2秒の無音で確定します。"
-                    SilenceMode.Relaxed -> "長めに待つので、考えながら話しても途中で切れにくくなります。"
-                },
-                selected = state.silenceMode == mode,
-                onClick = { onSilenceChange(mode) },
-            )
+            Text("話し終わりまでの待ち時間", style = MaterialTheme.typography.titleSmall)
+            for (mode in SilenceMode.entries) {
+                ChoiceRow(
+                    label = mode.label,
+                    description = when (mode) {
+                        SilenceMode.Fast -> "短い間で確定します。短文向け。"
+                        SilenceMode.Standard -> "既定。およそ1.2秒の無音で確定します。"
+                        SilenceMode.Relaxed -> "長めに待つので、考えながら話しても途中で切れにくくなります。"
+                    },
+                    selected = state.silenceMode == mode,
+                    onClick = { onSilenceChange(mode) },
+                )
+            }
         }
 
         SettingSwitch(
@@ -937,23 +944,25 @@ private fun CommandsPanel(
             onDelete = onDeleteTerm,
         )
 
-        Spacer(Modifier.height(8.dp))
-        Text("入力の反映", style = MaterialTheme.typography.titleLarge)
-        for (mode in IncrementalMode.entries) {
-            ChoiceRow(
-                label = when (mode) {
-                    IncrementalMode.Off -> "確定してから入力（既定）"
-                    IncrementalMode.StablePrefixes -> "区切りごとに早めに入力"
-                },
-                description = when (mode) {
-                    IncrementalMode.Off ->
-                        "発話が終わって確定したテキストだけをPCへ送ります。最も安全です。"
-                    IncrementalMode.StablePrefixes ->
-                        "文の区切り（。！？、長い句読点）ごとにPCへ入力します。認識結果が後から変わった場合は追加入力せず、画面に確認を出します。コマンドは確定結果だけで実行します。"
-                },
-                selected = state.incrementalMode == mode,
-                onClick = { onIncrementalChange(mode) },
-            )
+        if (state.transcriptionSource == TranscriptionSource.Android) {
+            Spacer(Modifier.height(8.dp))
+            Text("入力の反映", style = MaterialTheme.typography.titleLarge)
+            for (mode in IncrementalMode.entries) {
+                ChoiceRow(
+                    label = when (mode) {
+                        IncrementalMode.Off -> "確定してから入力（既定）"
+                        IncrementalMode.StablePrefixes -> "区切りごとに早めに入力"
+                    },
+                    description = when (mode) {
+                        IncrementalMode.Off ->
+                            "発話が終わって確定したテキストだけをPCへ送ります。最も安全です。"
+                        IncrementalMode.StablePrefixes ->
+                            "文の区切り（。！？、長い句読点）ごとにPCへ入力します。認識結果が後から変わった場合は追加入力せず、画面に確認を出します。コマンドは確定結果だけで実行します。"
+                    },
+                    selected = state.incrementalMode == mode,
+                    onClick = { onIncrementalChange(mode) },
+                )
+            }
         }
 
         Spacer(Modifier.height(4.dp))
